@@ -9,6 +9,8 @@ lives in the `botcore` package:
     botcore.memory   — SQLite chat history + facts + server roster
     botcore.ai       — OpenRouter client + ask_model()
     botcore.sounds   — playing audio in voice channels
+    botcore.tts      — speaking replies aloud
+    botcore.voices   — the voice engines (one file each)
     botcore.dcutils  — Discord message helpers
     botcore.slash    — all the slash (/) commands
 
@@ -77,6 +79,22 @@ def _clean_content(message: discord.Message) -> str:
     return text.strip()
 
 
+def _error_text(exc: Exception) -> str:
+    """The message to show the user when the AI call fails."""
+    if not isinstance(exc, APIStatusError):
+        return "ขอโทษนะ มีบางอย่างผิดพลาดตอนติดต่อ AI ลองใหม่อีกทีนะ"
+    if exc.status_code != 429:
+        return f"ขอโทษนะ ระบบ AI มีปัญหา (error {exc.status_code}) ลองใหม่อีกทีนะ"
+    if "free-models-per-day" not in str(exc):
+        return "ตอนนี้โมเดลไม่ว่าง (คิวเต็ม) รอสักครู่แล้วลองใหม่นะ 🙏"
+    # The free quota resets at midnight UTC; show that in local time.
+    hour, minute = divmod(int(round(config.TZ_OFFSET_HOURS * 60)) % (24 * 60), 60)
+    return (
+        "คุยกับพวกเธอทั้งวันจนเหนื่อยแล้ว คนระดับฉันก็ต้องนอนสวยๆ บ้างสิคะ 😴 "
+        f"ตื่นราวๆ {hour:02d}:{minute:02d} น. ค่อยมาคุยกันใหม่ ระหว่างนี้ก็คิดถึงฉันไปก่อนแล้วกัน 💅"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Events.
 # ---------------------------------------------------------------------------
@@ -111,46 +129,21 @@ async def on_message(message: discord.Message):
         return
     last_request_time[message.author.id] = now
 
-    author_name = message.author.display_name  # server nickname if set
+    author_name = dcutils.speaker_name(message.author)
 
     try:
         async with message.channel.typing():
             reply, speak_text = await ai.ask_model(user_text, author_name, message.guild)
-    except APIStatusError as exc:
-        log.exception("OpenRouter API error")
-        if exc.status_code == 429:
-            if "free-models-per-day" in str(exc):
-                total_min = int(round(config.TZ_OFFSET_HOURS * 60)) % (24 * 60)
-                rh, rm = divmod(total_min, 60)
-                await message.reply(
-                    f"โควตาฟรีวันนี้หมดแล้ว 😴 เดี๋ยวรีเซ็ตราวๆ {rh:02d}:{rm:02d} น. นะ~\n"
-                    "ระหว่างนี้ใช้ `/roll` `/calc` `/whoami` และคำสั่งอื่นที่ไม่ใช้ AI ได้เลย",
-                    mention_author=False,
-                )
-            else:
-                await message.reply(
-                    "ตอนนี้โมเดลไม่ว่าง (คิวเต็ม) รอสักครู่แล้วลองใหม่นะ 🙏",
-                    mention_author=False,
-                )
-            return
-        await message.reply(
-            f"ขอโทษนะ ระบบ AI มีปัญหา (error {exc.status_code}) ลองใหม่อีกทีนะ",
-            mention_author=False,
-        )
-        return
-    except Exception:
-        log.exception("Unexpected error while handling a message")
-        await message.reply(
-            "ขอโทษนะ มีบางอย่างผิดพลาดตอนติดต่อ AI ลองใหม่อีกทีนะ", mention_author=False
-        )
+    except Exception as exc:
+        log.exception("Failed to get an AI reply")
+        await message.reply(_error_text(exc), mention_author=False)
         return
 
     for chunk in dcutils.split_message(reply):
         await message.reply(chunk, mention_author=False)
 
-    # If the bot is in a voice channel and the model gave a Japanese version,
-    # speak that (the visible text stays in the user's language).
-    if message.guild is not None and message.guild.voice_client is not None and speak_text:
+    # speak() does nothing unless the bot is in a voice channel.
+    if message.guild is not None and speak_text:
         await tts.speak(message.guild.voice_client, speak_text)
 
 

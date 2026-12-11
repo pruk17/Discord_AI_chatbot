@@ -17,17 +17,14 @@ DISCORD_BOT_TOKEN = os.environ["DISCORD_BOT_TOKEN"]
 OPENROUTER_API_KEY = os.environ["OPENROUTER_API_KEY"]
 
 # --- Models (comma-separated; tried left-to-right, fallback on 429/errors) --
-OPENROUTER_MODEL = os.getenv(
-    "OPENROUTER_MODEL",
-    "google/gemma-4-31b-it:free,"
-    "google/gemma-4-26b-a4b-it:free,"
-    "openai/gpt-oss-20b:free,"
-    "openrouter/free",
-)
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openrouter/free")
 MODELS = [m.strip() for m in OPENROUTER_MODEL.split(",") if m.strip()]
+# Before switching models: how long to wait for a silent model to start
+# responding, and how long to pause after a busy one.
+MODEL_SWITCH_SECONDS = float(os.getenv("MODEL_SWITCH_SECONDS", "2.5"))
 
 # --- Behaviour --------------------------------------------------------------
-MAX_TOKENS = int(os.getenv("MAX_TOKENS", "1024"))
+MAX_TOKENS = int(os.getenv("MAX_TOKENS", "2048"))
 TEMPERATURE = float(os.getenv("TEMPERATURE", "0.6"))
 HISTORY_LIMIT = int(os.getenv("HISTORY_LIMIT", "10"))
 USER_COOLDOWN_SECONDS = float(os.getenv("USER_COOLDOWN_SECONDS", "5"))
@@ -36,11 +33,19 @@ TZ_OFFSET_HOURS = float(os.getenv("TZ_OFFSET_HOURS", "7"))
 LOCAL_TZ = datetime.timezone(datetime.timedelta(hours=TZ_OFFSET_HOURS))
 ENABLE_MEMBERS = os.getenv("ENABLE_MEMBERS", "false").lower() in ("1", "true", "yes")
 GUILD_ID = os.getenv("GUILD_ID", "").strip()
+# The boss needs both this name and this role; the name alone is an impostor.
+BOSS_NAME = os.getenv("BOSS_NAME", "BIG BOI")
+BOSS_ROLE = os.getenv("BOSS_ROLE", "Big Boi")
 
 # --- Voice ------------------------------------------------------------------
 JOIN_SOUND = os.getenv("JOIN_SOUND", "sounds/join.mp3")
 KURU_SOUND = os.getenv("KURU_SOUND", "sounds/kuru.mp3")
 FFMPEG_PATH = os.getenv("FFMPEG_PATH", "ffmpeg")
+
+# Voice engine for spoken replies: off, voicevox (Japanese), edge or fish (Thai).
+TTS_ENGINE = os.getenv("TTS_ENGINE", "off").strip().lower()
+# Only synthesize the first N characters (keeps CPU synthesis fast).
+TTS_MAX_CHARS = int(os.getenv("TTS_MAX_CHARS", "200"))
 
 # --- VOICEVOX (Japanese text-to-speech) -------------------------------------
 # URL of the VOICEVOX ENGINE (run it via Docker). If the bot runs on the same
@@ -48,23 +53,26 @@ FFMPEG_PATH = os.getenv("FFMPEG_PATH", "ffmpeg")
 VOICEVOX_URL = os.getenv("VOICEVOX_URL", "http://localhost:50021")
 # Speaker/style id. Find it with: GET /speakers (e.g. 3 = ずんだもん ノーマル).
 VOICEVOX_SPEAKER = int(os.getenv("VOICEVOX_SPEAKER", "3"))
-# When True, the bot speaks its reply aloud if it's in a voice channel.
-TTS_ENABLED = os.getenv("TTS_ENABLED", "true").lower() in ("1", "true", "yes")
-# Only synthesize the first N characters (keeps CPU synthesis fast).
-TTS_MAX_CHARS = int(os.getenv("TTS_MAX_CHARS", "200"))
+
+# --- Edge TTS (online voices; the default is multilingual) ------------------
+EDGE_VOICE = os.getenv("EDGE_VOICE", "en-US-EmmaMultilingualNeural")
+
+# --- Fish Audio (expressive voices) -----------------------------------------
+FISH_API_KEY = os.getenv("FISH_API_KEY", "")
+# Clip of the voice to copy; needs a .txt next to it with the words spoken in it.
+FISH_VOICE = os.getenv("FISH_VOICE", "sounds/fish_voice.mp3")
+# Semitones to raise (or lower, if negative) the voice; 0 = unchanged.
+FISH_PITCH = float(os.getenv("FISH_PITCH", "0"))
+# Whether the bot may sound shy after someone flirts several times in a row.
+FISH_SHY = os.getenv("FISH_SHY", "false").lower() in ("1", "true", "yes")
 
 # --- Prompt / notes ---------------------------------------------------------
-SYSTEM_PROMPT = os.getenv(
-    "SYSTEM_PROMPT",
-    "You are Officer (also called Herta), a chill, friendly character in a Discord server. "
-    "Reply in the SAME language the user writes in (Thai to Thai, Japanese to Japanese, etc.). "
-    "Keep replies to 1-2 short sentences. Be lightly playful, never rude.",
-)
+SYSTEM_PROMPT = os.environ["SYSTEM_PROMPT"]  # required: the bot's personality
 
-# Added to the system prompt ONLY when the bot is in a voice channel: it asks
+# For TTS_ENGINE=voicevox, added ONLY when the bot is in a voice channel: it asks
 # the model to also provide a Japanese spoken version (read aloud by VOICEVOX)
 # while the visible text stays in the user's language.
-SAY_NOTE = (
+VOICE_VOX_SAY_NOTE = (
     "\n\nYou are currently in a voice channel. You MUST add a Japanese SPOKEN version of your reply at the end. "
     "Translate your ENTIRE reply into natural, casual Japanese that conveys the SAME meaning"
     "Do NOT shorten the reply into a single short phrase.\n"
@@ -75,6 +83,25 @@ SAY_NOTE = (
     "DO NOT output just [[SAY: text]] — the ID number and the '|' separator are MANDATORY. "
     "The Emotion ID MUST match the mood of your text (e.g. if you sound angry, use 78). "
     "DO NOT put emojis, English words, or symbols inside the [[SAY: ...]] block."
+)
+
+# For TTS_ENGINE=fish, added ONLY when the bot is in a voice channel: it asks
+# the model to pick the tone of voice for its reply.
+FISH_SAY_NOTE = (
+    "\n\nYou are currently in a voice channel, so your reply will be spoken aloud. "
+    "At the very end of your reply, add how a voice actor should say those exact "
+    "words as [[SAY: <tone>]], using 1-3 English words. The tone must fit the words. "
+    "Use \"smug\" for your usual self. When the moment calls for another emotion "
+    "(annoyed, angry, excited, bored, gentle, ...), use that instead. "
+    "Example: [[SAY: annoyed, sarcastic]]"
+)
+
+# Added after FISH_SAY_NOTE only when FISH_SHY is on.
+FISH_SHY_NOTE = (
+    "\n\nShyness is rare. Use a shy tone only when the same person has flirted with "
+    "you in at least 3 messages in a row, counting this one: exactly [[SAY: shy]] if "
+    "that person is BIG BOI, or exactly [[SAY: flustered, defensive]] for anyone else. "
+    "A single compliment is not enough."
 )
 
 # Appended to the system prompt: explains the "Name:" labeling + fact tags.

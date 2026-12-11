@@ -10,6 +10,7 @@ Two layers:
 import collections
 import logging
 import sqlite3
+from contextlib import closing
 
 from . import config
 
@@ -20,11 +21,16 @@ log = logging.getLogger(config.LOGGER_NAME)
 shared_history: collections.deque = collections.deque(maxlen=config.HISTORY_LIMIT)
 
 
-# --- schema -----------------------------------------------------------------
+# --- database ---------------------------------------------------------------
+def _execute(sql: str, params: tuple = ()) -> list[tuple]:
+    """Run one statement, commit it, and return any rows."""
+    with closing(sqlite3.connect(config.DB_PATH)) as con, con:
+        return con.execute(sql, params).fetchall()
+
+
 def init_db() -> None:
     """Create the messages + facts tables (and migrate old DBs)."""
-    con = sqlite3.connect(config.DB_PATH)
-    con.execute(
+    _execute(
         "CREATE TABLE IF NOT EXISTS messages ("
         "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
         "  role TEXT NOT NULL,"
@@ -33,37 +39,29 @@ def init_db() -> None:
         "  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP"
         ")"
     )
-    con.execute(
+    _execute(
         "CREATE TABLE IF NOT EXISTS facts ("
         "  key TEXT PRIMARY KEY,"
         "  value TEXT NOT NULL,"
         "  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP"
         ")"
     )
-    columns = [row[1] for row in con.execute("PRAGMA table_info(messages)").fetchall()]
-    if "author" not in columns:
-        con.execute("ALTER TABLE messages ADD COLUMN author TEXT")
-    con.commit()
-    con.close()
+    if "author" not in [row[1] for row in _execute("PRAGMA table_info(messages)")]:
+        _execute("ALTER TABLE messages ADD COLUMN author TEXT")
 
 
 # --- chat history -----------------------------------------------------------
 def save_message(role: str, content: str, author: str | None) -> None:
-    con = sqlite3.connect(config.DB_PATH)
-    con.execute(
+    _execute(
         "INSERT INTO messages (role, content, author) VALUES (?, ?, ?)",
         (role, content, author),
     )
-    con.commit()
-    con.close()
 
 
 def load_recent(limit: int) -> list[dict]:
-    con = sqlite3.connect(config.DB_PATH)
-    rows = con.execute(
+    rows = _execute(
         "SELECT role, content, author FROM messages ORDER BY id DESC LIMIT ?", (limit,)
-    ).fetchall()
-    con.close()
+    )
     return [{"role": r, "content": c, "author": a} for r, c, a in reversed(rows)]
 
 
@@ -92,28 +90,19 @@ def format_for_model(entry: dict) -> dict:
 # --- facts ------------------------------------------------------------------
 def set_fact(key: str, value: str) -> None:
     """Insert or overwrite a fact (upsert on key)."""
-    con = sqlite3.connect(config.DB_PATH)
-    con.execute(
+    _execute(
         "INSERT INTO facts (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
         (key, value),
     )
-    con.commit()
-    con.close()
 
 
 def delete_fact(key: str) -> None:
-    con = sqlite3.connect(config.DB_PATH)
-    con.execute("DELETE FROM facts WHERE key = ?", (key,))
-    con.commit()
-    con.close()
+    _execute("DELETE FROM facts WHERE key = ?", (key,))
 
 
 def all_facts() -> list[tuple[str, str]]:
-    con = sqlite3.connect(config.DB_PATH)
-    rows = con.execute("SELECT key, value FROM facts ORDER BY key").fetchall()
-    con.close()
-    return rows
+    return _execute("SELECT key, value FROM facts ORDER BY key")
 
 
 def facts_block() -> str:
@@ -144,8 +133,11 @@ def extract_speech(reply: str) -> tuple[str, str | None]:
     Returns (visible_text, japanese_to_speak). The visible text keeps the user's
     language; the Japanese part (or None if the model didn't add one) is spoken.
     """
-    match = config.SAY_RE.search(reply)
-    say = match.group(1).strip() if match else None
+    # Take the LAST match: if reasoning leaks through, the prompt's own
+    # "[[SAY: ...]]" example may appear inside it, so the real spoken line is
+    # the one the model actually emits at the end, not the example above it.
+    matches = list(config.SAY_RE.finditer(reply))
+    say = matches[-1].group(1).strip() if matches else None
     visible = config.SAY_RE.sub("", reply).strip()
     return visible, say
 
